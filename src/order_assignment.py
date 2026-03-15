@@ -1,8 +1,12 @@
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 from pathlib import Path
 from typing import Optional
+from loguru import logger as log
+from IPython.display import display
 from dataclasses import dataclass, field
+from plotly.subplots import make_subplots
 from sklearn.preprocessing import MinMaxScaler
 from pulp import (
     PULP_CBC_CMD,
@@ -312,10 +316,10 @@ class AssignmentSystem:
 
     def optimize(
         self,
-        cap_factor:            float          = 1.0,
-        tipos_excluidos:       Optional[list] = None,
+        cap_factor: float = 1.0,
+        tipos_excluidos: Optional[list] = None,
         proveedores_excluidos: Optional[list] = None,
-        solo_prioridad_alta:   bool           = False,
+        solo_prioridad_alta: bool = False,
     ) -> ScenarioResult:
         """
         Solves the global order assignment problem as a MILP.
@@ -354,6 +358,7 @@ class AssignmentSystem:
                 and performance metrics.
         """
         self._check_scored()
+        log.info(f"Retail Order Assignment Optimization with puLP - Capacity factor = {cap_factor}:")
 
         tipos_excl = set(tipos_excluidos or [])
         provs_excl = set(proveedores_excluidos or [])
@@ -389,11 +394,11 @@ class AssignmentSystem:
                           "cobertura_pct": 0, "valor_objetivo": 0.0, "cap_factor": cap_factor},
             )
 
-        prio_dict    = dict(zip(ords["id_orden"], ords["prioridad"]))
+        prio_dict = dict(zip(ords["id_orden"], ords["prioridad"]))
         minutos_dict = dict(zip(ords["id_orden"], ords["minutos"]))
-        uni_dict     = dict(zip(ords["id_orden"], ords["unidades"]))
-        tipo_dict    = dict(zip(ords["id_orden"], ords["tipo_producto"]))
-        ORDENES      = ords["id_orden"].tolist()
+        uni_dict = dict(zip(ords["id_orden"], ords["unidades"]))
+        tipo_dict = dict(zip(ords["id_orden"], ords["tipo_producto"]))
+        ORDENES = ords["id_orden"].tolist()
 
         from collections import defaultdict
         orden_to_provs:  dict = defaultdict(list)
@@ -455,6 +460,14 @@ class AssignmentSystem:
             "valor_objetivo":    asignacion_df["valor_contrib"].sum() if n_asig_total > 0 else 0.0,
             "cap_factor":        cap_factor,
         }
+
+        total_ord = len(self.ordenes_validas)+len(self.ordenes_sin_cobertura)
+        
+        log.info(f"Total orders: {total_ord}")
+        log.info(f"Orders with coverage: {n_total_ords} ({n_total_ords/total_ord*100:.1f}%)")
+        log.info(f"Orders assigned: {n_asig_total} ({n_asig_total/n_total_ords*100:.1f}%)")
+        log.info(f"Unassigned orders: {n_total_ords - n_asig_total}")
+        log.info(f"Objective value (MILP): {metricas['valor_objetivo']:.2f}")
 
         return ScenarioResult(
             nombre="base",
@@ -615,6 +628,347 @@ class AssignmentSystem:
             "Valor Objetivo": round(s.metricas["valor_objetivo"], 2),
             "Factor Cap":     s.metricas["cap_factor"],
         } for s in scenarios])
+
+
+    def plot_result(
+        self,
+        result:          ScenarioResult,
+        top_n_suppliers: int = 20,
+    ) -> "go.Figure":
+        """
+        Generates a four-panel interactive dashboard for a ScenarioResult.
+ 
+        The dashboard surfaces the four most operationally relevant dimensions
+        of the assignment solution:
+ 
+            Panel 1 — Coverage by product type, sorted by demand/capacity ratio.
+                Color encodes constraint severity: red > 1.5x, orange 0.9–1.5x,
+                green < 0.9x. A dotted reference line marks 100% coverage.
+ 
+            Panel 2 — Top N suppliers by capacity utilization (%).
+                Color encodes load level: red > 90%, orange 60–90%, green < 60%.
+                A dotted line marks the saturation threshold at 100%.
+ 
+            Panel 3 — Assigned vs unassigned orders broken down by priority level.
+                Shows whether the model correctly prioritised high-priority orders.
+ 
+ 
+        Args:
+            result : ScenarioResult
+                The result object returned by optimize() or run_scenario().
+ 
+            top_n_suppliers : int, default=20
+                Number of suppliers to display in the utilization panel,
+                ranked by descending capacity utilization percentage.
+ 
+ 
+        Returns:
+            plotly.graph_objects.Figure
+                Interactive Plotly figure. Call .show() to render in a notebook.
+ 
+        Raises:
+            ImportError: If plotly is not installed.
+        """
+        self._check_scored()
+ 
+        asignacion_df = result.asignacion
+        resumen_df    = result.resumen_tipos
+ 
+        _C = {
+            "dark":   "#1F2D3D",
+            "blue":   "#2980B9",
+            "green":  "#27AE60",
+            "red":    "#C0392B",
+            "orange": "#D35400",
+            "gray":   "#7F8C8D",
+        }
+ 
+        rt = resumen_df[resumen_df["ordenes_totales"] > 0].sort_values(
+            "cobertura_pct", ascending=True
+        )
+        cov_colors = [
+            _C["red"]    if c < 50  else
+            _C["orange"] if c < 100 else
+            _C["green"]
+            for c in rt["cobertura_pct"]
+        ]
+ 
+        util = (
+            asignacion_df.groupby("id_prov")["minutos"].sum().reset_index()
+            .merge(self.cap_activa[["id_prov", "capacidad_min"]], on="id_prov")
+            .assign(util_pct=lambda df: df["minutos"] / df["capacidad_min"] * 100)
+            .nlargest(top_n_suppliers, "util_pct")
+        )
+        util_colors = [
+            _C["red"]    if x > 90 else
+            _C["orange"] if x > 60 else
+            _C["green"]
+            for x in util["util_pct"]
+        ]
+ 
+        assigned_ids = set(asignacion_df["id_orden"])
+        ords = self.ordenes.copy()
+        ords["asignada"] = ords["id_orden"].isin(assigned_ids)
+ 
+        fig = make_subplots(
+            rows=2, cols=2,
+            subplot_titles=[
+                "Coverage by Product Type  (sorted by coverage %)",
+                f"Top {top_n_suppliers} Suppliers — Capacity Utilization (%)",
+                "Assigned vs Unassigned Orders by Priority",
+                "",
+            ],
+            vertical_spacing=0.18,
+            horizontal_spacing=0.10,
+        )
+ 
+        fig.add_trace(go.Bar(
+            x=rt["tipo_producto"],
+            y=rt["cobertura_pct"],
+            marker_color=cov_colors,
+            text=[f"{v:.0f}%" for v in rt["cobertura_pct"]],
+            textposition="outside",
+            textfont_size=9,
+            customdata=np.column_stack([
+                rt["ordenes_asignadas"],
+                rt["ordenes_totales"],
+                rt["ratio_dc"],
+            ]),
+            hovertemplate=(
+                "<b>%{x}</b><br>"
+                "Coverage: %{y:.1f}%<br>"
+                "Assigned: %{customdata[0]} / %{customdata[1]}<br>"
+                "D/C ratio: %{customdata[2]:.2f}x"
+                "<extra></extra>"
+            ),
+            showlegend=False,
+        ), row=1, col=1)
+        fig.add_hline(y=100, line_dash="dot", line_color=_C["gray"],
+                      line_width=1, row=1, col=1)
+ 
+        fig.add_trace(go.Bar(
+            x=util["id_prov"].astype(str),
+            y=util["util_pct"],
+            marker_color=util_colors,
+            text=[f"{v:.1f}%" for v in util["util_pct"]],
+            textposition="outside",
+            textfont_size=9,
+            customdata=np.column_stack([util["minutos"], util["capacidad_min"]]),
+            hovertemplate=(
+                "<b>Supplier %{x}</b><br>"
+                "Utilization: %{y:.1f}%<br>"
+                "Used: %{customdata[0]:,.0f} min<br>"
+                "Capacity: %{customdata[1]:,.0f} min"
+                "<extra></extra>"
+            ),
+            showlegend=False,
+        ), row=1, col=2)
+        fig.add_hline(y=100, line_dash="dot", line_color=_C["red"],
+                      line_width=1, row=1, col=2)
+ 
+        for asignada, label, color in [
+            (True,  "Assigned",     _C["blue"]),
+            (False, "Not Assigned", _C["red"]),
+        ]:
+            sub    = ords[ords["asignada"] == asignada]
+            counts = sub["prioridad"].value_counts().sort_index()
+            fig.add_trace(go.Bar(
+                name=label,
+                x=["P1", "P2", "P3"],
+                y=[counts.get(1.0, 0), counts.get(2.0, 0), counts.get(3.0, 0)],
+                marker_color=color,
+                hovertemplate=f"<b>{label}</b><br>%{{x}}: %{{y}} orders<extra></extra>",
+            ), row=2, col=1)
+ 
+        fig.update_layout(
+            title=dict(
+                text=(
+                    f"Assignment Results — {result.nombre}   |   "
+                    f"Assigned: {result.metricas['ordenes_asignadas']} / "
+                    f"{result.metricas['ordenes_totales']}   |   "
+                    f"Objective value: {result.metricas['valor_objetivo']:.1f}"
+                ),
+                font_size=13,
+                font_color=_C["dark"],
+            ),
+            height=800,
+            barmode="group",
+            plot_bgcolor="white",
+            paper_bgcolor="white",
+            font=dict(family="Arial", size=10, color=_C["dark"]),
+            legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
+            margin=dict(t=90, b=40, l=50, r=30),
+        )
+        fig.update_xaxes(tickangle=-38, showgrid=False, row=1, col=1)
+        fig.update_xaxes(tickangle=-45, showgrid=False, row=1, col=2)
+        fig.update_yaxes(showgrid=True, gridcolor="#F0F0F0")
+ 
+        return fig
+
+
+    def plot_sequence(
+        self,
+        result:        ScenarioResult,
+        top_n:         int  = 15,
+        show_table:    bool = True,
+    ) -> "go.Figure":
+        """
+        Displays the WSPT sequencing results for a ScenarioResult.
+ 
+        Computes and displays scheduling KPIs as a table, then renders
+        a Gantt chart showing the order processing sequence for the most
+        loaded suppliers.
+ 
+        Scheduling KPIs:
+            - Weighted Completion Time (CTW): sum of each order's finish time
+              weighted by its priority. Minimized by the WSPT rule.
+            - Maximum makespan: finish time of the last order across all suppliers.
+            - Average makespan: mean finish time per supplier.
+ 
+        The Gantt chart shows each assigned order as a horizontal bar, colored
+        by priority level. A vertical dotted line marks each supplier's total
+        capacity as a reference for utilization.
+ 
+        Args:
+            result : ScenarioResult
+                The result object returned by optimize() or run_scenario().
+                If result.secuencia is empty, sequence() is called automatically.
+ 
+            top_n : int, default=15
+                Number of suppliers to display in the Gantt chart,
+                ranked by descending total load (fin_min).
+ 
+            show_table : bool, default=True
+                If True, displays a styled detail table with the first 30 rows
+                of the sequencing DataFrame after the Gantt chart.
+ 
+        Returns:
+            plotly.graph_objects.Figure
+                Interactive Plotly figure. Call .show() to render in a notebook.
+        """
+        from IPython.display import display
+ 
+        self._check_scored()
+ 
+        secuencia_df = (
+            result.secuencia if not result.secuencia.empty
+            else self.sequence(result.asignacion)
+        )
+ 
+        if secuencia_df.empty:
+            raise ValueError("No sequencing data available. Run optimize() first.")
+ 
+        _PRIO_COLORS = {1.0: "#C0392B", 2.0: "#D35400", 3.0: "#2980B9"}
+        _DARK        = "#1F2D3D"
+ 
+        ctw_total    = secuencia_df["ctw"].sum()
+        makespan_max = secuencia_df["fin_min"].max()
+        makespan_med = secuencia_df.groupby("id_prov")["fin_min"].max().mean()
+ 
+        kpi_df = pd.DataFrame([
+            {"KPI": "Weighted Completion Time (CTW)", "Value": f"{ctw_total:,.0f} min"},
+            {"KPI": "Maximum makespan (busiest supplier)", "Value": f"{makespan_max:,.0f} min"},
+            {"KPI": "Average makespan per supplier",       "Value": f"{makespan_med:,.0f} min"},
+        ])
+        display(
+            kpi_df.style
+            .hide(axis="index")
+            .set_properties(**{"text-align": "left"})
+            .set_table_styles([
+                {"selector": "th", "props": [("text-align", "left"),
+                                              ("background-color", _DARK),
+                                              ("color", "white")]},
+            ])
+        )
+ 
+        top_carga = (
+            secuencia_df.groupby("id_prov")["fin_min"].max()
+            .nlargest(top_n).index.tolist()
+        )
+        gantt_df = secuencia_df[secuencia_df["id_prov"].isin(top_carga)]
+        provs_y  = {p: i for i, p in enumerate(reversed(top_carga))}
+ 
+        fig = go.Figure()
+ 
+        for _, row in gantt_df.iterrows():
+            color = _PRIO_COLORS.get(row["prioridad"], "#7F8C8D")
+            fig.add_trace(go.Scatter(
+                x=[row["inicio_min"], row["fin_min"], row["fin_min"],
+                   row["inicio_min"], row["inicio_min"]],
+                y=[provs_y[row["id_prov"]] - 0.38, provs_y[row["id_prov"]] - 0.38,
+                   provs_y[row["id_prov"]] + 0.38, provs_y[row["id_prov"]] + 0.38,
+                   provs_y[row["id_prov"]] - 0.38],
+                fill="toself",
+                fillcolor=color,
+                opacity=0.82,
+                line=dict(color="white", width=0.8),
+                mode="lines",
+                name="",
+                showlegend=False,
+                hovertemplate=(
+                    f"<b>Order {row['id_orden']}</b><br>"
+                    f"Supplier: {row['id_prov']}<br>"
+                    f"Type: {row['tipo_producto']}<br>"
+                    f"Priority: P{int(row['prioridad'])}<br>"
+                    f"Duration: {row['minutos']:,.0f} min<br>"
+                    f"Start: {row['inicio_min']:,.0f} min<br>"
+                    f"End: {row['fin_min']:,.0f} min"
+                    "<extra></extra>"
+                ),
+            ))
+ 
+        for prio, col in _PRIO_COLORS.items():
+            fig.add_trace(go.Scatter(
+                x=[None], y=[None], mode="markers",
+                marker=dict(size=12, color=col, symbol="square"),
+                name=f"P{int(prio)}",
+            ))
+ 
+        for prov in top_carga:
+            cap = self.cap_dict.get(prov, 0)
+            fig.add_shape(
+                type="line",
+                x0=cap, x1=cap,
+                y0=provs_y[prov] - 0.45,
+                y1=provs_y[prov] + 0.45,
+                line=dict(color="black", width=1.5, dash="dot"),
+            )
+ 
+        fig.update_layout(
+            title=f"WSPT Schedule — {result.nombre}  (Top {top_n} suppliers by load)",
+            xaxis=dict(title="Cumulative minutes", showgrid=True, gridcolor="#F0F0F0"),
+            yaxis=dict(
+                tickvals=list(provs_y.values()),
+                ticktext=[f"Supplier {p}" for p in reversed(top_carga)],
+                showgrid=False,
+            ),
+            height=max(400, top_n * 28 + 120),
+            plot_bgcolor="white",
+            paper_bgcolor="white",
+            font=dict(family="Arial", size=10, color=_DARK),
+            legend=dict(orientation="h", yanchor="bottom", y=1.01,
+                        xanchor="right", x=1, title="Priority"),
+            margin=dict(t=80, b=40, l=100, r=30),
+        )
+ 
+        if show_table:
+            display(
+                secuencia_df[
+                    ["id_prov", "posicion", "id_orden", "tipo_producto", "prioridad",
+                     "minutos", "wspt_ratio", "inicio_min", "fin_min"]
+                ]
+                .sort_values(["id_prov", "posicion"]).head(30).reset_index(drop=True)
+                .style.background_gradient(subset=["prioridad", "wspt_ratio"], cmap="RdYlGn")
+                .format({
+                    "minutos":     "{:,.0f}",
+                    "wspt_ratio":  "{:.5f}",
+                    "inicio_min":  "{:,.0f}",
+                    "fin_min":     "{:,.0f}",
+                })
+            )
+ 
+        return fig
+
 
     def _check_loaded(self) -> None:
         """
