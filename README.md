@@ -25,8 +25,9 @@ This repository contains the solution to a two-module technical assessment cover
 │   │       └── historico_extrusora.csv
 ├── src/
 │   └── order_assignment.py       # MILP optimization engine (Module 1)
-├── Modulo1.ipynb                 # Order assignment system
-├── Modulo2.ipynb                 # Time series & energy efficiency analysis
+├── notebooks/
+│   ├── Modulo1.ipynb                 # Order assignment system
+│   └── Modulo2.ipynb                 # Time series & energy efficiency analysis
 └── requirements.txt
 ```
 
