@@ -207,6 +207,7 @@ class AssignmentSystem:
                 The current instance with computed score tables and lookup structures.
         """
         self._check_loaded()
+        log.info("Computing supplier experience score:")
 
         tipos_por_prov = (
             self.proveedores
@@ -245,8 +246,9 @@ class AssignmentSystem:
             .groupby(["id_prov", "tipo_inferido"])["unidades_fab"]
             .sum()
             .reset_index()
-            .rename(columns={"tipo_inferido": "tipo_producto", "unidades_fab": "exp_tipo"})
+            .rename(columns={"tipo_inferido": "tipo_producto", "unidades_fab": "exp_confirmada"}) 
         )
+
         exp_residual = (
             hist[hist["tipo_inferido"].isna()]
             .groupby("id_prov")["unidades_fab"]
@@ -258,23 +260,31 @@ class AssignmentSystem:
             tipos_por_prov
             .explode("tipos")
             .rename(columns={"tipos": "tipo_producto"})
-            .merge(exp_confirmada[["id_prov", "tipo_producto", "exp_tipo"]],
+            .merge(exp_confirmada[["id_prov", "tipo_producto", "exp_confirmada"]],
                    on=["id_prov", "tipo_producto"], how="left")
             .merge(exp_residual, on="id_prov", how="left")
         )
-        exp_por_tipo["exp_tipo"] = exp_por_tipo.apply(
-            lambda r: r["exp_tipo"]
-                      if pd.notna(r["exp_tipo"]) and r["exp_tipo"] > 0
-                      else (r["exp_residual"] / r["n_tipos"]
-                            if pd.notna(r["exp_residual"]) else 0),
-            axis=1,
-        ).fillna(0)
+
+        exp_por_tipo["exp_confirmada"] = exp_por_tipo["exp_confirmada"].fillna(0)
+        exp_por_tipo["exp_residual"] = exp_por_tipo["exp_residual"].fillna(0)
+        
+        exp_por_tipo["exp_tipo"] = (
+            exp_por_tipo["exp_confirmada"] + 
+            np.where(
+                exp_por_tipo["n_tipos"] > 0,
+                exp_por_tipo["exp_residual"] / exp_por_tipo["n_tipos"],
+                0
+            )
+        )
+
         exp_por_tipo["score_experiencia"] = (
             exp_por_tipo.groupby("tipo_producto")["exp_tipo"]
             .transform(lambda x: self._scaler.fit_transform(
                 np.log1p(x.values.reshape(-1, 1))
             ).flatten())
         )
+
+        self.detalle_experiencia = exp_por_tipo.copy()
 
         self.score_df = (
             self.proveedores[self.proveedores["id_prov"].isin(self.cap_dict)]
@@ -312,6 +322,12 @@ class AssignmentSystem:
         )
 
         self._scored = True
+        log.info(
+            "Calculated scores: {} active pairs | max score: {:.4f} | avg score: {:.4f}",
+            len(self.score_df),
+            self.score_df["score_compuesto"].max(),
+            self.score_df["score_compuesto"].mean(),
+        )
         return self
 
     def optimize(
